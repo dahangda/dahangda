@@ -2,7 +2,7 @@
 """Count an author's commits reachable from all accessible GitHub branch heads.
 
 Includes owned, collaborator and organization repositories, forks and private
-repositories. Match the GitHub account or owner-confirmed historical author
+repositories. Match owner-confirmed GitHub accounts or historical author
 emails; names alone are not sufficient. Reject conflicting account identities.
 Includes merge commits authored by the user; deduplicates SHAs globally. Excludes
 deleted branches, tags alone, local branches and company-hosted Git servers.
@@ -24,8 +24,11 @@ SHA = re.compile(r"[0-9a-f]{40}")
 # Historical identities explicitly confirmed by the profile owner. Keep these
 # scoped to that account so --username cannot attribute them to another user.
 HISTORICAL_AUTHOR_EMAILS = {
-    "dahangda": ("yanhang@bobfintech.com.cn", "yanhang@291gmail.com"),
+    "dahangda": ("yanhang@bobfintech.com.cn", "yanhang@291gmail.com", "yanhang@dinoai.ai"),
 }
+# Owner-confirmed secondary account yanhangdino. Pin the identity returned by
+# GitHub commit metadata rather than trusting an author name or a renamed login.
+ADDITIONAL_AUTHOR_IDS = {"dahangda": ("U_kgDOFP_g2w",)}
 HISTORY_BATCH_SIZE = 5
 HISTORY_FRAGMENT = """
 fragment HistoryPage on CommitHistoryConnection {
@@ -118,28 +121,40 @@ class GitHub:
                 return
             page += 1
 
-    def histories(self, full_name, heads, user_id, emails):
+    def histories(self, full_name, heads, user_id, emails, additional_user_ids=()):
         """Batch immutable heads and independently paginate each author filter.
 
         GitHub's author id takes precedence over emails, so keep them in separate
         aliases. Finished connections are excluded from subsequent requests.
         """
         owner, name = full_name.split("/")
-        states = {f"h{i}": {"head": head, "account": True, "emails": bool(emails),
-                            "accountAfter": None, "emailsAfter": None,
-                            "accountSeen": set(), "emailsSeen": set()}
-                  for i, head in enumerate(heads)}
-        while any(s["account"] or s["emails"] for s in states.values()):
-            declarations = ["$owner: String!", "$name: String!", "$user: ID!", "$emails: [String!]!"]
-            variables = {"owner": owner, "name": name, "user": user_id, "emails": list(emails)}
+        filters = {"account": ("user", "ID!", "id", user_id)}
+        for index, extra_id in enumerate(dict.fromkeys(additional_user_ids), 1):
+            if extra_id != user_id:
+                filters[f"account{index}"] = (f"user{index}", "ID!", "id", extra_id)
+        if emails:
+            filters["emails"] = ("emails", "[String!]!", "emails", list(emails))
+        states = {}
+        for i, head in enumerate(heads):
+            state = {"head": head}
+            for identity in filters:
+                state.update({identity: True, f"{identity}After": None, f"{identity}Seen": set()})
+            states[f"h{i}"] = state
+        while any(s[identity] for s in states.values() for identity in filters):
+            declarations = ["$owner: String!", "$name: String!"]
+            variables = {"owner": owner, "name": name}
+            for identity, (variable, kind, _, value) in filters.items():
+                if any(s[identity] for s in states.values()):
+                    declarations.append(f"${variable}: {kind}")
+                    variables[variable] = value
             fields = []
             for alias, state in states.items():
-                if not state["account"] and not state["emails"]:
+                if not any(state[identity] for identity in filters):
                     continue
                 declarations.append(f"${alias}Head: GitObjectID!")
                 variables[f"{alias}Head"] = state["head"]
                 histories = []
-                for identity, author_filter in (("account", "id: $user"), ("emails", "emails: $emails")):
+                for identity, (variable, _, field, _) in filters.items():
                     # Omitting a completed connection also avoids an unbounded
                     # query when the caller has no historical emails configured.
                     if not state[identity]:
@@ -148,16 +163,9 @@ class GitHub:
                     declarations.append(f"${cursor_name}: String")
                     variables[cursor_name] = state[f"{identity}After"]
                     histories.append(f"{identity}: history(first: 100, after: ${cursor_name}, "
-                                     f"author: {{{author_filter}}}) {{ ...HistoryPage }}")
+                                     f"author: {{{field}: ${variable}}}) {{ ...HistoryPage }}")
                 fields.append(f"{alias}: object(oid: ${alias}Head) {{ ... on Commit {{ "
                               + " ".join(histories) + " } }")
-            # Declare the email variable only when an email connection is active.
-            if not any(s["emails"] for s in states.values()):
-                declarations.remove("$emails: [String!]!")
-                variables.pop("emails")
-            if not any(s["account"] for s in states.values()):
-                declarations.remove("$user: ID!")
-                variables.pop("user")
             query = ("query(" + ", ".join(declarations) + ") { repository(owner: $owner, name: $name) { "
                      + " ".join(fields) + " } } " + HISTORY_FRAGMENT)
             data = self.graphql(query, variables)
@@ -165,12 +173,12 @@ class GitHub:
             if not isinstance(repository, dict):
                 raise StatsError("GitHub repository history unavailable; collection incomplete.")
             for alias, state in states.items():
-                if not state["account"] and not state["emails"]:
+                if not any(state[identity] for identity in filters):
                     continue
                 obj = repository.get(alias)
                 if not isinstance(obj, dict):
                     raise StatsError("GitHub commit history unavailable; collection incomplete.")
-                for identity in ("account", "emails"):
+                for identity in filters:
                     if not state[identity]:
                         continue
                     connection = obj.get(identity)
@@ -245,6 +253,8 @@ def collect_repository(api, full_name, username, user_id, completed_heads):
     commits, heads = set(), set()
     branches = 0
     emails = HISTORICAL_AUTHOR_EMAILS.get(username.casefold(), ())
+    additional_user_ids = ADDITIONAL_AUTHOR_IDS.get(username.casefold(), ())
+    author_ids = {user_id, *additional_user_ids}
     for branch in api.pages(f"repos/{full_name}/branches"):
         head = commit_sha((branch.get("commit") or {}).get("sha"))
         branches += 1
@@ -256,16 +266,20 @@ def collect_repository(api, full_name, username, user_id, completed_heads):
     ordered_heads = sorted(heads)
     for offset in range(0, len(ordered_heads), HISTORY_BATCH_SIZE):
         batch = ordered_heads[offset:offset + HISTORY_BATCH_SIZE]
-        for identity, commit in api.histories(full_name, batch, user_id, emails):
+        for identity, commit in api.histories(full_name, batch, user_id, emails, additional_user_ids):
             author = commit.get("author")
-            if identity == "account":
-                valid = isinstance(author, dict) and author.get("id") == user_id
+            # Inspect the raw author email, never the committer or name. GitHub
+            # can filter a confirmed account while hiding its GitActor.user;
+            # accept that case only with an explicitly confirmed author email.
+            email = ((commit.get("commit") or {}).get("author") or {}).get("email")
+            confirmed_email = isinstance(email, str) and email.casefold() in emails
+            if identity.startswith("account"):
+                valid = (isinstance(author, dict) and author.get("id") in author_ids or
+                         author is None and confirmed_email)
             else:
-                # Inspect the raw author email, never the committer or name.
-                email = ((commit.get("commit") or {}).get("author") or {}).get("email")
-                valid = (isinstance(email, str) and email.casefold() in emails and
+                valid = (confirmed_email and
                          (author is None or
-                          isinstance(author, dict) and author.get("id") == user_id))
+                          isinstance(author, dict) and author.get("id") in author_ids))
             if not valid:
                 raise StatsError("Author identity could not be verified; collection incomplete.")
             # Account and email queries can overlap, including after an email

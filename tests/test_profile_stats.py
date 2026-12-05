@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.profile_stats import (
-    END, START, HISTORICAL_AUTHOR_EMAILS, GitHub, HTTPError, StatsError,
+    END, START, HISTORICAL_AUTHOR_EMAILS, ADDITIONAL_AUTHOR_IDS, GitHub, HTTPError, StatsError,
     collect, collect_repository, render_card, replace_stats, update,
 )
 
@@ -49,12 +49,16 @@ class FixtureAPI(GitHub):
                 continue
             alias = key[:-4]
             obj = {}
-            for identity in ("account", "emails"):
+            identities = [key[len(alias):-len("After")] for key in variables
+                          if key.startswith(alias) and key.endswith("After")]
+            for identity in identities:
                 cursor_name = f"{alias}{identity}After"
                 if cursor_name not in variables:
                     continue
                 if identity == "account":
                     items = self.data[(endpoint, head)]
+                elif identity.startswith("account"):
+                    items = self.data.get((endpoint, head, variables["user" + identity[len("account"):]]), [])
                 else:
                     items = []
                     for email in variables["emails"]:
@@ -99,6 +103,11 @@ def fixture():
 
 
 class CollectionTests(unittest.TestCase):
+    def setUp(self):
+        identities = patch.dict(ADDITIONAL_AUTHOR_IDS, {"dahangda": ("USER_8",)})
+        identities.start()
+        self.addCleanup(identities.stop)
+
     def test_feature_private_and_fork_commits_count_once(self):
         api = fixture()
         self.assertEqual(collect(api, "dahangda"), {"commits": 4, "repositories": 4, "branches": 5, "unavailable_repositories": 0})
@@ -114,7 +123,7 @@ class CollectionTests(unittest.TestCase):
 
     def test_historical_emails_include_unlinked_commits_and_deduplicate(self):
         api = fixture()
-        company, old_email = HISTORICAL_AUTHOR_EMAILS["dahangda"]
+        company, old_email = HISTORICAL_AUTHOR_EMAILS["dahangda"][:2]
         def historical(number, email, linked=False):
             return {"sha": sha(number), "author": {"id": "USER_7"} if linked else None,
                     "commit": {"author": {"name": "mac", "email": email}}}
@@ -200,6 +209,62 @@ class CollectionTests(unittest.TestCase):
         requests = [params for path, params in api.calls if path == "graphql"]
         self.assertTrue(requests)
         self.assertTrue(all("emails" not in params for params in requests))
+        self.assertTrue(all("user1" not in params for params in requests))
+
+    def test_secondary_account_and_company_email_deduplicate_across_branches(self):
+        api = fixture()
+        email = "yanhang@dinoai.ai"
+        linked = {**commit(5, author=8), "commit": {"author": {"email": email}}}
+        for head in (sha(10), sha(11)):
+            api.data[("repos/owner/public/commits", head, "USER_8")] = [linked]
+        api.data[("repos/org/private/commits", sha(12), "USER_8")] = [linked]
+        api.data[("repos/org/private/commits", sha(12), email)] = [
+            linked, {"sha": sha(6), "author": None, "commit": {"author": {"email": email}}}]
+        self.assertEqual(collect(api, "dahangda")["commits"], 6)
+        requests = [params for path, params in api.calls if path == "graphql"]
+        self.assertEqual(len(requests), 3)
+        self.assertTrue(all(p["user1"] == "USER_8" for p in requests))
+
+    def test_secondary_account_paginates_after_other_filters_finish(self):
+        api = fixture()
+        api.data[("repos/org/private/commits", sha(12), "USER_8")] = [
+            commit(n, author=8) for n in range(1000, 1201)]
+        self.assertEqual(collect(api, "dahangda")["commits"], 205)
+        requests = [params for path, params in api.calls
+                    if path == "graphql" and params.get("h0Head") == sha(12)]
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(requests[2]["h0account1After"], "200")
+        self.assertNotIn("user", requests[1])
+        self.assertNotIn("emails", requests[1])
+        self.assertEqual(requests[1]["user1"], "USER_8")
+
+    def test_hidden_secondary_account_requires_confirmed_author_email(self):
+        for email in ("yanhang@dinoai.ai", "YANHANG@DINOAI.AI", "someone@example.com", None):
+            with self.subTest(email=email):
+                api = fixture()
+                api.data[("repos/org/private/commits", sha(12), "USER_8")] = [
+                    {"sha": sha(5), "author": None, "commit": {"author": {"email": email}}}]
+                if email and email.casefold() == "yanhang@dinoai.ai":
+                    self.assertEqual(collect(api, "dahangda")["commits"], 5)
+                else:
+                    with self.assertRaises(StatsError):
+                        collect(api, "dahangda")
+
+    def test_unconfirmed_account_with_company_email_preserves_existing_cards(self):
+        email = "yanhang@dinoai.ai"
+        for identity in ("USER_8", email):
+            with self.subTest(identity=identity), tempfile.TemporaryDirectory() as directory:
+                readme = Path(directory) / "README.md"
+                readme.write_text(START + END)
+                update(fixture(), "dahangda", readme)
+                paths = [readme, *sorted((readme.parent / "profile").glob("*.svg"))]
+                before = [path.read_bytes() for path in paths]
+                api = fixture()
+                api.data[("repos/org/private/commits", sha(12), identity)] = [
+                    {**commit(5, author=9), "commit": {"author": {"email": email}}}]
+                with self.assertRaises(StatsError):
+                    update(api, "dahangda", readme)
+                self.assertEqual([path.read_bytes() for path in paths], before)
 
     def test_pagination_for_repositories_branches_and_commits(self):
         repos = [{"id": n, "full_name": f"owner/repo{n}"} for n in range(101)]
