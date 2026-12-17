@@ -21,6 +21,10 @@ iOS 开发者 · 郑州大学计算机科学学士
 - **质量 / 交付**：Firebase · BigQuery · Swift Testing / XCUITest · fastlane · GitHub Actions
 - **日常工具**：Xcode · VS Code · Codex / Claude Code · MCP / Skills · Figma · 飞书
 
+## 开源贡献
+
+- [腾讯 PAG](https://github.com/Tencent/libpag/issues/3851) · 反馈 iOS 渲染崩溃并提出修复建议，官方已采纳并发布新版。
+
 ## Projects
 
 - [CodeSnippets](https://github.com/dahangda/CodeSnippets)：Xcode 常用代码片段。
