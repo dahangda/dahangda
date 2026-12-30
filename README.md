@@ -35,8 +35,8 @@ iOS 开发者 · 郑州大学计算机科学学士
 
 <!-- PROFILE-STATS:START -->
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./profile/commits-dark.svg?v=1591">
-  <source media="(prefers-color-scheme: light)" srcset="./profile/commits-light.svg?v=1591">
-  <img alt="GitHub 全分支提交 · 1,591 次" src="./profile/commits-light.svg?v=1591" width="340" height="128">
+  <source media="(prefers-color-scheme: dark)" srcset="./profile/commits-dark.svg?v=1593">
+  <source media="(prefers-color-scheme: light)" srcset="./profile/commits-light.svg?v=1593">
+  <img alt="GitHub 全分支提交 · 1,593 次" src="./profile/commits-light.svg?v=1593" width="340" height="128">
 </picture>
 <!-- PROFILE-STATS:END -->
